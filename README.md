@@ -1,18 +1,5 @@
 <h1 align="center">WeFlow-macOS</h1>
 
-<p align="center">
-  <img src="next.png" alt="WeFlow-macOS app preview" width="90%">
-</p>
-
-<p align="center">
-  面向 macOS（Apple Silicon）的全本地微信聊天记录提取、浏览、多格式导出与年度报告桌面应用
-</p>
-
-<p align="center">
-  <a href="https://github.com/peryixing-lab/WeFlow-macOS/stargazers"><img src="https://img.shields.io/github/stars/peryixing-lab/WeFlow-macOS?style=flat&label=Stars&labelColor=2A3B4C&color=60A5FA" alt="Stargazers"></a>
-  <a href="https://github.com/peryixing-lab/WeFlow-macOS/network/members"><img src="https://img.shields.io/github/forks/peryixing-lab/WeFlow-macOS?style=flat&label=Forks&labelColor=2A3B4C&color=60A5FA" alt="Forks"></a>
-  <a href="https://github.com/peryixing-lab/WeFlow-macOS/releases"><img src="https://img.shields.io/github/v/release/peryixing-lab/WeFlow-macOS?style=flat&label=Release&labelColor=2A3B4C&color=60A5FA" alt="Release"></a>
-</p>
 
 ## 简介
 
