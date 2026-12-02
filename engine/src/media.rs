@@ -1,8 +1,10 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit};
 use aes::Aes128;
+use md5::{Digest, Md5};
 use walkdir::WalkDir;
 
 use crate::protocol::alpha::engine::v1::{
@@ -45,6 +47,20 @@ pub fn detect_raster_format(bytes: &[u8]) -> Option<(&'static str, &'static str)
     None
 }
 
+pub fn is_wxgf_format(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && &bytes[0..4] == b"wxgf"
+}
+
+fn detect_decrypted_media_format(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if let Some(raster) = detect_raster_format(bytes) {
+        return Some(raster);
+    }
+    if is_wxgf_format(bytes) {
+        return Some(("wxgf", "image/wxgf"));
+    }
+    None
+}
+
 pub fn derive_xor_key_from_legacy_dat(bytes: &[u8]) -> Option<u8> {
     if bytes.len() < 8 {
         return None;
@@ -81,13 +97,53 @@ pub fn derive_xor_key_from_v4_tail(bytes: &[u8]) -> Option<u8> {
     let k1 = bytes[n - 2] ^ 0xFF;
     let k2 = bytes[n - 1] ^ 0xD9;
     if k1 == k2 {
-        Some(k1)
-    } else {
-        None
+        return Some(k1);
     }
+    if xor_size >= 4 && n >= 4 {
+        let png_end: [u8; 4] = [0xAE, 0x42, 0x60, 0x82];
+        let pk = bytes[n - 4] ^ png_end[0];
+        if (1..4).all(|i| (bytes[n - 4 + i] ^ png_end[i]) == pk) {
+            return Some(pk);
+        }
+    }
+    None
 }
 
-fn aes_128_ecb_decrypt(ciphertext: &[u8], key: &[u8; 16]) -> Result<Vec<u8>, ()> {
+/// Mirrors WeChat 4.x `GetXorKey(uin)`:
+/// returns the first non-zero byte among `uin`, `uin >> 1`, `uin >> 2`, `uin >> 3`.
+pub fn derive_xor_key_from_uin(uin: u64) -> Option<u8> {
+    for shift in 0..4 {
+        let b = ((uin >> shift) & 0xff) as u8;
+        if b != 0 {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn vote_xor_key(samples: &[Vec<u8>]) -> Option<u8> {
+    let mut counts: HashMap<u8, usize> = HashMap::new();
+    for bytes in samples {
+        let k = if bytes.len() >= 15 && (&bytes[0..6] == &V1_MAGIC || &bytes[0..6] == &V2_MAGIC) {
+            derive_xor_key_from_v4_tail(bytes)
+        } else {
+            derive_xor_key_from_legacy_dat(bytes)
+        };
+        if let Some(key) = k {
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .max_by(|(ka, ca), (kb, cb)| ca.cmp(cb).then_with(|| kb.cmp(ka)))
+        .map(|(k, _)| k)
+}
+
+fn aes_128_ecb_decrypt(
+    ciphertext: &[u8],
+    key: &[u8; 16],
+    require_pkcs7: bool,
+) -> Result<Vec<u8>, ()> {
     if ciphertext.is_empty() {
         return Ok(Vec::new());
     }
@@ -100,13 +156,19 @@ fn aes_128_ecb_decrypt(ciphertext: &[u8], key: &[u8; 16]) -> Result<Vec<u8>, ()>
         let block = GenericArray::from_mut_slice(chunk);
         cipher.decrypt_block(block);
     }
-    // Strip PKCS7 padding if valid
+    let mut unpadded = false;
     if let Some(&pad_len) = out.last() {
         let p = pad_len as usize;
-        if p >= 1 && p <= 16 && out.len() >= p && out[out.len() - p..].iter().all(|&b| b == pad_len)
+        if (1..=16).contains(&p)
+            && out.len() >= p
+            && out[out.len() - p..].iter().all(|&b| b == pad_len)
         {
             out.truncate(out.len() - p);
+            unpadded = true;
         }
+    }
+    if require_pkcs7 && !unpadded {
+        return Err(());
     }
     Ok(out)
 }
@@ -128,15 +190,28 @@ pub fn decrypt_dat_bytes(
         let is_v1 = &bytes[0..6] == &V1_MAGIC;
         let aes_raw_size = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
         let xor_size = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
-        let aes_padded = if aes_raw_size == 0 {
+        let header_len = 15usize;
+        let pkcs7_padded = if aes_raw_size == 0 {
+            0
+        } else {
+            ((aes_raw_size / 16) + 1) * 16
+        };
+        let ceil16_padded = if aes_raw_size == 0 {
             0
         } else {
             ((aes_raw_size + 15) / 16) * 16
         };
-        let header_len = 15usize;
-        if header_len.saturating_add(aes_padded).saturating_add(xor_size) > bytes.len() {
-            return Err("invalid_payload");
-        }
+
+        let (aes_padded, require_pkcs7) =
+            if header_len.saturating_add(pkcs7_padded).saturating_add(xor_size) <= bytes.len() {
+                (pkcs7_padded, aes_raw_size > 0)
+            } else if header_len.saturating_add(ceil16_padded).saturating_add(xor_size)
+                <= bytes.len()
+            {
+                (ceil16_padded, false)
+            } else {
+                return Err("invalid_payload");
+            };
 
         let key_16: [u8; 16] = if let Some(k) = aes_key {
             if k.len() != 16 {
@@ -152,7 +227,11 @@ pub fn decrypt_dat_bytes(
         };
 
         let aes_slice = &bytes[header_len..header_len + aes_padded];
-        let decrypted_head = aes_128_ecb_decrypt(aes_slice, &key_16).map_err(|_| "invalid_payload")?;
+        let decrypted_head =
+            aes_128_ecb_decrypt(aes_slice, &key_16, require_pkcs7).map_err(|_| "invalid_payload")?;
+        if require_pkcs7 && decrypted_head.len() != aes_raw_size {
+            return Err("invalid_payload");
+        }
 
         let raw_start = header_len + aes_padded;
         let raw_end = bytes.len() - xor_size;
@@ -165,7 +244,7 @@ pub fn decrypt_dat_bytes(
             out.push(b ^ effective_xor);
         }
 
-        let Some((ext, mime)) = detect_raster_format(&out) else {
+        let Some((ext, mime)) = detect_decrypted_media_format(&out) else {
             return Err("invalid_payload");
         };
         return Ok(DecryptedImage {
@@ -192,11 +271,13 @@ pub fn decrypt_dat_bytes(
 
 pub fn find_sample_dat_files(account_dir: &Path, limit: usize) -> Vec<PathBuf> {
     let mut results = Vec::new();
+    let mut seen = HashSet::new();
     let roots = [
         account_dir.join("msg").join("attach"),
         account_dir.join("FileStorage").join("Image"),
         account_dir.join("FileStorage").join("Image2"),
         account_dir.join("msg"),
+        account_dir.join("cache"),
     ];
     for root in roots {
         if !root.is_dir() {
@@ -216,14 +297,252 @@ pub fn find_sample_dat_files(account_dir: &Path, limit: usize) -> Vec<PathBuf> {
                     .map(|e| e.eq_ignore_ascii_case("dat"))
                     .unwrap_or(false)
             {
-                results.push(path.to_path_buf());
-                if results.len() >= limit {
-                    return results;
+                let buf = path.to_path_buf();
+                if seen.insert(buf.clone()) {
+                    results.push(buf);
+                    if results.len() >= limit {
+                        return results;
+                    }
                 }
             }
         }
     }
     results
+}
+
+#[derive(Debug, Clone)]
+pub struct DerivedImageKeys {
+    pub xor_key: u8,
+    pub aes_key: Vec<u8>,
+    pub sample_uri: String,
+    pub checked: u32,
+    pub matched: u32,
+    pub provider: &'static str,
+}
+
+fn md5_lower_hex(input: &str) -> String {
+    let digest = Md5::digest(input.as_bytes());
+    hex::encode(digest)
+}
+
+fn split_account_folder_name(folder: &str) -> (Option<String>, Option<String>) {
+    let Some((prefix, suffix)) = folder.rsplit_once('_') else {
+        return (None, None);
+    };
+    if prefix.is_empty()
+        || suffix.len() != 4
+        || !suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return (None, None);
+    }
+    (Some(prefix.to_string()), Some(suffix.to_ascii_lowercase()))
+}
+
+fn collect_wechat_documents_roots(account_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(doc_root) = account_dir.parent().and_then(|p| p.parent()) {
+        if doc_root.is_dir() && seen.insert(doc_root.to_path_buf()) {
+            roots.push(doc_root.to_path_buf());
+        }
+    }
+    let container_docs = crate::key_extract::resolve_real_user_home()
+        .join("Library")
+        .join("Containers")
+        .join("com.tencent.xinWeChat")
+        .join("Data")
+        .join("Documents");
+    if container_docs.is_dir() && seen.insert(container_docs.clone()) {
+        roots.push(container_docs);
+    }
+    roots
+}
+
+fn extract_uin_from_kvcomm_filename(name: &str) -> Option<u64> {
+    let rest = name
+        .strip_prefix("key_reportnow_")
+        .or_else(|| name.strip_prefix("key_"))
+        .or_else(|| name.strip_prefix("reportnow_"))
+        .or_else(|| name.strip_prefix("monitordata_"))
+        .unwrap_or(name);
+    let token = rest.split('_').next()?;
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    token.parse::<u64>().ok().filter(|&v| v > 0)
+}
+
+fn collect_uin_candidates(doc_roots: &[PathBuf], uin_md5_prefix: Option<&str>) -> Vec<u64> {
+    let mut uin_set = HashSet::new();
+    for doc_root in doc_roots {
+        let mut scan_dirs = vec![
+            doc_root.join("app_data").join("net").join("kvcomm"),
+            doc_root.join("app_data").join("ilink").join("kvcomm"),
+        ];
+        let radium_ilink = doc_root.join("app_data").join("radium").join("ilink");
+        if let Ok(entries) = fs::read_dir(&radium_ilink) {
+            for entry in entries.flatten() {
+                let kv = entry.path().join("kvcomm");
+                if kv.is_dir() {
+                    scan_dirs.push(kv);
+                }
+            }
+        }
+        for dir in scan_dirs {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let Some(name) = fname.to_str() else {
+                    continue;
+                };
+                if let Some(uin) = extract_uin_from_kvcomm_filename(name) {
+                    uin_set.insert(uin);
+                }
+            }
+        }
+    }
+
+    let mut uins: Vec<u64> = uin_set.into_iter().collect();
+    uins.sort_unstable();
+    if let Some(prefix) = uin_md5_prefix {
+        uins.sort_by_key(|uin| {
+            let matches = md5_lower_hex(&uin.to_string()).starts_with(prefix);
+            (!matches, *uin)
+        });
+    }
+    uins
+}
+
+fn collect_username_candidates(
+    account_dir: &Path,
+    subject_id: Option<&str>,
+    doc_roots: &[PathBuf],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |val: String| {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    if let Some(folder) = account_dir.file_name().and_then(|s| s.to_str()) {
+        if let (Some(base), _) = split_account_folder_name(folder) {
+            push(base);
+        }
+    }
+    if let Some(subj) = subject_id {
+        if let (Some(base), _) = split_account_folder_name(subj.trim()) {
+            push(base);
+        }
+        push(subj.to_string());
+    }
+    if let Some(folder) = account_dir.file_name().and_then(|s| s.to_str()) {
+        push(folder.to_string());
+    }
+    for doc_root in doc_roots {
+        let login_dir = doc_root.join("app_data").join("login");
+        let Ok(entries) = fs::read_dir(&login_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    push(name.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn auto_derive_image_keys(
+    account_dir: &Path,
+    subject_id: Option<&str>,
+) -> Result<DerivedImageKeys, EngineError> {
+    let sample_paths = find_sample_dat_files(account_dir, 32);
+    if sample_paths.is_empty() {
+        return Err(EngineError::validation("IMAGE_KEY_TEMPLATE_NOT_FOUND"));
+    }
+
+    let mut samples: Vec<Vec<u8>> = Vec::new();
+    let mut first_sample_uri: Option<String> = None;
+    for path in &sample_paths {
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
+            continue;
+        }
+        if first_sample_uri.is_none() {
+            first_sample_uri = Some(path.to_string_lossy().to_string());
+        }
+        samples.push(bytes);
+    }
+    if samples.is_empty() {
+        return Err(EngineError::validation("IMAGE_KEY_TEMPLATE_NOT_FOUND"));
+    }
+
+    let sample_uri = first_sample_uri.unwrap_or_default();
+    let checked = samples.len() as u32;
+    let derived_xor = vote_xor_key(&samples);
+    let has_v2 = samples
+        .iter()
+        .any(|b| b.len() >= 15 && &b[0..6] == &V2_MAGIC);
+
+    if has_v2 {
+        let doc_roots = collect_wechat_documents_roots(account_dir);
+        let uin_md5_prefix = account_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|f| split_account_folder_name(f).1);
+        let uins = collect_uin_candidates(&doc_roots, uin_md5_prefix.as_deref());
+        let usernames = collect_username_candidates(account_dir, subject_id, &doc_roots);
+
+        for uin in uins {
+            let xor_cand = derived_xor.or_else(|| derive_xor_key_from_uin(uin)).unwrap_or(0);
+            for username in &usernames {
+                let hash_hex = md5_lower_hex(&format!("{uin}{username}"));
+                let aes_key = hash_hex.as_bytes()[..16].to_vec();
+                let matched = samples
+                    .iter()
+                    .filter(|b| decrypt_dat_bytes(b, Some(xor_cand), Some(&aes_key)).is_ok())
+                    .count() as u32;
+                if matched > 0 {
+                    return Ok(DerivedImageKeys {
+                        xor_key: xor_cand,
+                        aes_key,
+                        sample_uri,
+                        checked,
+                        matched,
+                        provider: "macos-v2-derived",
+                    });
+                }
+            }
+        }
+    }
+
+    // Fallback for V1 `.dat` and legacy single-byte XOR `.dat`
+    let v1_xor = derived_xor.unwrap_or(0);
+    let matched = samples
+        .iter()
+        .filter(|b| decrypt_dat_bytes(b, Some(v1_xor), Some(V1_DEFAULT_AES_KEY)).is_ok())
+        .count() as u32;
+    if matched > 0 {
+        return Ok(DerivedImageKeys {
+            xor_key: v1_xor,
+            aes_key: V1_DEFAULT_AES_KEY.to_vec(),
+            sample_uri,
+            checked,
+            matched,
+            provider: "macos-auto",
+        });
+    }
+
+    Err(EngineError::validation("IMAGE_KEY_SCAN_NO_MATCH"))
 }
 
 fn verify_samples(
@@ -330,9 +649,6 @@ pub fn handle_configure_image_key(
     }
 
     let mode = ImageKeyConfigureMode::try_from(req.mode).unwrap_or(ImageKeyConfigureMode::Unspecified);
-    if mode == ImageKeyConfigureMode::Memory {
-        return Err(EngineError::validation("IMAGE_KEY_MEMORY_SCAN_UNSUPPORTED"));
-    }
 
     let account = vault
         .read(|s| s.accounts.iter().find(|a| a.id == account_id).cloned())
@@ -374,7 +690,7 @@ pub fn handle_configure_image_key(
 
             Ok(ConfigureImageKeyResponse {
                 status: Some(build_status(
-                    checked > 0 || true,
+                    true,
                     true,
                     verified,
                     sample_uri,
@@ -394,52 +710,13 @@ pub fn handle_configure_image_key(
                 }),
             })
         }
-        ImageKeyConfigureMode::Auto => {
-            let samples = find_sample_dat_files(&layout.account_dir, 16);
-            if samples.is_empty() {
-                return Err(EngineError::validation("IMAGE_SAMPLE_NOT_FOUND"));
-            }
-            let mut derived_xor: Option<u8> = None;
-            let mut derived_aes: Option<Vec<u8>> = None;
-            let mut checked = 0u32;
-            let mut matched = 0u32;
-
-            for path in &samples {
-                let Ok(bytes) = fs::read(path) else {
-                    continue;
-                };
-                checked += 1;
-                if bytes.len() >= 15 && &bytes[0..6] == &V1_MAGIC {
-                    if derived_xor.is_none() {
-                        derived_xor = derive_xor_key_from_v4_tail(&bytes);
-                    }
-                    if derived_aes.is_none() {
-                        derived_aes = Some(V1_DEFAULT_AES_KEY.to_vec());
-                    }
-                } else if bytes.len() >= 15 && &bytes[0..6] == &V2_MAGIC {
-                    if derived_xor.is_none() {
-                        derived_xor = derive_xor_key_from_v4_tail(&bytes);
-                    }
-                } else if derived_xor.is_none() {
-                    derived_xor = derive_xor_key_from_legacy_dat(&bytes);
-                }
-
-                if decrypt_dat_bytes(&bytes, derived_xor, derived_aes.as_deref()).is_ok() {
-                    matched += 1;
-                }
-            }
-
-            if matched == 0 && derived_xor.is_none() {
-                return Err(EngineError::validation("IMAGE_KEY_AUTO_UNAVAILABLE"));
-            }
-            if matched == 0 {
-                // V2 `.dat` detected without an AES key
-                return Err(EngineError::validation("IMAGE_KEY_AES_REQUIRED"));
-            }
-
-            let sample_uri = samples[0].to_string_lossy().to_string();
-            let final_xor = derived_xor.unwrap_or(0);
-            let final_aes = derived_aes.unwrap_or_else(|| V1_DEFAULT_AES_KEY.to_vec());
+        ImageKeyConfigureMode::Auto | ImageKeyConfigureMode::Memory => {
+            let subject_hint = if account.subject_id.trim().is_empty() {
+                None
+            } else {
+                Some(account.subject_id.as_str())
+            };
+            let derived = auto_derive_image_keys(&layout.account_dir, subject_hint)?;
 
             vault.mutate(|state| {
                 let acc = state
@@ -447,25 +724,25 @@ pub fn handle_configure_image_key(
                     .iter_mut()
                     .find(|a| a.id == account_id)
                     .ok_or_else(|| EngineError::not_found("ACCOUNT_NOT_FOUND"))?;
-                acc.image_xor_key = Some(final_xor);
-                acc.image_aes_key = Some(final_aes.clone());
-                acc.image_sample_uri = sample_uri.clone();
+                acc.image_xor_key = Some(derived.xor_key);
+                acc.image_aes_key = Some(derived.aes_key.clone());
+                acc.image_sample_uri = derived.sample_uri.clone();
                 Ok(())
             })?;
 
             Ok(ConfigureImageKeyResponse {
-                status: Some(build_status(true, true, true, sample_uri, String::new())),
+                status: Some(build_status(true, true, true, derived.sample_uri, String::new())),
                 evidence: Some(ImageKeyCandidateEvidence {
-                    provider: "macos-auto".to_string(),
+                    provider: derived.provider.to_string(),
                     dat_magic_verified: true,
                     verification: "sample-verified".to_string(),
-                    templates_checked: checked,
-                    matching_templates: matched,
+                    templates_checked: derived.checked,
+                    matching_templates: derived.matched,
                     evidence_digest: Vec::new(),
                 }),
             })
         }
-        ImageKeyConfigureMode::Memory | ImageKeyConfigureMode::Unspecified => {
+        ImageKeyConfigureMode::Unspecified => {
             Err(EngineError::validation("IMAGE_KEY_REQUEST_INVALID"))
         }
     }
@@ -492,4 +769,147 @@ pub fn handle_clear_image_key(
     Ok(ClearImageKeyResponse {
         status: Some(build_status(false, false, false, String::new(), String::new())),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes::cipher::BlockEncrypt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn aes_128_ecb_encrypt_pkcs7(plaintext: &[u8], key: &[u8; 16]) -> Vec<u8> {
+        let cipher = Aes128::new(GenericArray::from_slice(key));
+        let pad_len = 16 - (plaintext.len() % 16);
+        let mut buf = plaintext.to_vec();
+        buf.extend(std::iter::repeat(pad_len as u8).take(pad_len));
+        for chunk in buf.chunks_exact_mut(16) {
+            let block = GenericArray::from_mut_slice(chunk);
+            cipher.encrypt_block(block);
+        }
+        buf
+    }
+
+    fn build_v2_dat(plain: &[u8], aes_raw_size: usize, xor_size: usize, aes_key: &[u8; 16], xor_key: u8) -> Vec<u8> {
+        let head = &plain[..aes_raw_size];
+        let mid_end = plain.len() - xor_size;
+        let mid = &plain[aes_raw_size..mid_end];
+        let tail = &plain[mid_end..];
+        let enc_head = aes_128_ecb_encrypt_pkcs7(head, aes_key);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&V2_MAGIC);
+        out.extend_from_slice(&(aes_raw_size as u32).to_le_bytes());
+        out.extend_from_slice(&(xor_size as u32).to_le_bytes());
+        out.push(0x01);
+        out.extend_from_slice(&enc_head);
+        out.extend_from_slice(mid);
+        for &b in tail {
+            out.push(b ^ xor_key);
+        }
+        out
+    }
+
+    fn make_temp_test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("weflow-media-test-{tag}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_v2_pkcs7_1024_roundtrip_exact_bytes() {
+        let mut plain = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01];
+        plain.resize(1500, 0x42);
+        plain[1498] = 0xFF;
+        plain[1499] = 0xD9;
+
+        let aes_key: [u8; 16] = *b"0123456789abcdef";
+        let xor_key = 0xBB;
+        // aes_raw_size = 1024 -> PKCS#7 ciphertext is 1040 bytes, leaving 1500 - 1024 - 128 = 348 raw gap bytes
+        let dat = build_v2_dat(&plain, 1024, 128, &aes_key, xor_key);
+        assert_eq!(dat.len(), 15 + 1040 + 348 + 128);
+
+        let dec = decrypt_dat_bytes(&dat, Some(xor_key), Some(&aes_key)).unwrap();
+        assert_eq!(dec.ext, "jpg");
+        assert_eq!(dec.bytes.len(), plain.len());
+        assert_eq!(dec.bytes, plain);
+    }
+
+    #[test]
+    fn test_v2_wxgf_requires_valid_key() {
+        let mut plain = b"wxgf\x13\x00\x02\x06\xa4\x00\x72\x00".to_vec();
+        plain.resize(1200, 0x33);
+
+        let aes_key: [u8; 16] = *b"abcdef0123456789";
+        let wrong_key: [u8; 16] = *b"fedcba9876543210";
+        let dat = build_v2_dat(&plain, 1024, 176, &aes_key, 0x5A);
+
+        let dec = decrypt_dat_bytes(&dat, Some(0x5A), Some(&aes_key)).unwrap();
+        assert_eq!(dec.ext, "wxgf");
+        assert_eq!(dec.bytes, plain);
+        assert!(decrypt_dat_bytes(&dat, Some(0x5A), Some(&wrong_key)).is_err());
+    }
+
+    #[test]
+    fn test_derive_xor_tail_jpeg_png_and_uin() {
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpg.resize(200, 0x11);
+        jpg[198] = 0xFF;
+        jpg[199] = 0xD9;
+        let dat_jpg = build_v2_dat(&jpg, 64, 64, b"0123456789abcdef", 0xBB);
+        assert_eq!(derive_xor_key_from_v4_tail(&dat_jpg), Some(0xBB));
+
+        let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        png.resize(200, 0x22);
+        png[196..200].copy_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+        let dat_png = build_v2_dat(&png, 64, 64, b"0123456789abcdef", 0x7E);
+        assert_eq!(derive_xor_key_from_v4_tail(&dat_png), Some(0x7E));
+
+        assert_eq!(derive_xor_key_from_uin(12345678), Some(0x4E));
+        assert_eq!(derive_xor_key_from_uin(0x100), Some(0x80));
+        assert_eq!(derive_xor_key_from_uin(0), None);
+    }
+
+    #[test]
+    fn test_auto_derive_v2_image_keys_from_kvcomm_and_account_dir() {
+        let root = make_temp_test_dir("auto-v2");
+        let kvcomm = root.join("app_data").join("net").join("kvcomm");
+        let acc_dir = root
+            .join("xwechat_files")
+            .join("wxid_demo_account_25d5")
+            .join("msg")
+            .join("attach")
+            .join("peer")
+            .join("2025-01")
+            .join("Img");
+        fs::create_dir_all(&kvcomm).unwrap();
+        fs::create_dir_all(&acc_dir).unwrap();
+
+        // Noise UIN + matching UIN (md5("12345678") starts with "25d5")
+        fs::write(kvcomm.join("key_999999_4066648333_1_1_1_3600_input.statistic"), b"").unwrap();
+        fs::write(kvcomm.join("key_12345678_4066648333_1_1_1_3600_input.statistic"), b"").unwrap();
+
+        let aes_hex = md5_lower_hex("12345678wxid_demo_account");
+        let mut aes_key = [0u8; 16];
+        aes_key.copy_from_slice(&aes_hex.as_bytes()[..16]);
+
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+        jpg.resize(1300, 0x77);
+        jpg[1298] = 0xFF;
+        jpg[1299] = 0xD9;
+        let dat = build_v2_dat(&jpg, 1024, 276, &aes_key, 0x4E);
+        fs::write(acc_dir.join("sample.dat"), &dat).unwrap();
+
+        let account_root = root.join("xwechat_files").join("wxid_demo_account_25d5");
+        let derived = auto_derive_image_keys(&account_root, Some("wxid_fallback")).unwrap();
+        assert_eq!(derived.xor_key, 0x4E);
+        assert_eq!(derived.aes_key.as_slice(), &aes_key);
+        assert_eq!(derived.matched, 1);
+        assert_eq!(derived.provider, "macos-v2-derived");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -15,7 +15,10 @@ use crate::key_extract::{
     load_existing_verified_keys, write_all_keys_json, ExtractionMethod, ExtractionOptions,
     KeyExtractionReport,
 };
-use crate::media::{derive_xor_key_from_legacy_dat, derive_xor_key_from_v4_tail, find_sample_dat_files};
+use crate::media::{
+    auto_derive_image_keys, derive_xor_key_from_legacy_dat, derive_xor_key_from_v4_tail,
+    find_sample_dat_files,
+};
 use crate::vault::{new_uuid_v4, StoredAccount};
 use crate::wcdb::{
     clean_account_subject_id, detect_self_username, inspect_layout, load_optional_user_keys,
@@ -906,14 +909,20 @@ fn cmd_export_chat(args: &[String]) -> i32 {
     }
 
     let mut image_xor_key = None;
+    let mut image_aes_key = None;
     if include_media {
-        for sample in find_sample_dat_files(&layout.account_dir, 8) {
-            if let Ok(bytes) = fs::read(&sample) {
-                if let Some(k) =
-                    derive_xor_key_from_v4_tail(&bytes).or_else(|| derive_xor_key_from_legacy_dat(&bytes))
-                {
-                    image_xor_key = Some(k);
-                    break;
+        if let Ok(derived) = auto_derive_image_keys(&layout.account_dir, Some(&my_subject_id)) {
+            image_xor_key = Some(derived.xor_key);
+            image_aes_key = Some(derived.aes_key);
+        } else {
+            for sample in find_sample_dat_files(&layout.account_dir, 8) {
+                if let Ok(bytes) = fs::read(&sample) {
+                    if let Some(k) = derive_xor_key_from_v4_tail(&bytes)
+                        .or_else(|| derive_xor_key_from_legacy_dat(&bytes))
+                    {
+                        image_xor_key = Some(k);
+                        break;
+                    }
                 }
             }
         }
@@ -935,6 +944,7 @@ fn cmd_export_chat(args: &[String]) -> i32 {
         database_key_hex: default_key.clone(),
         per_db_keys: per_db_keys.clone(),
         image_xor_key,
+        image_aes_key,
         ..Default::default()
     };
 
