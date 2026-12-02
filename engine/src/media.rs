@@ -978,6 +978,91 @@ pub fn wrap_pcm_as_wav(pcm_s16le: &[u8], sample_rate: u32, channels: u16) -> Vec
     wav
 }
 
+fn is_raw_amr_nb(blob: &[u8]) -> bool {
+    if blob.len() < 6 {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut frames = 0usize;
+    while i < blob.len() {
+        let toc = blob[i];
+        // RFC 4867 storage format: F/unused/Q reserved bits (0x83) must be 0.
+        if (toc & 0x83) != 0 {
+            return false;
+        }
+        let ft = (toc >> 3) & 0x0F;
+        let frame_size = match ft {
+            0 => 13,
+            1 => 14,
+            2 => 16,
+            3 => 18,
+            4 => 20,
+            5 => 21,
+            6 => 27,
+            7 => 32,
+            8 => 6,
+            15 => 1,
+            _ => return false,
+        };
+        if i + frame_size > blob.len() {
+            return false;
+        }
+        i += frame_size;
+        frames += 1;
+    }
+    frames >= 2
+}
+
+fn decode_amr_via_ffmpeg(blob: &[u8], ffmpeg: &Path) -> Option<(Vec<u8>, &'static str)> {
+    let mp3 = if blob.starts_with(b"#!AMR\n") || blob.starts_with(b"#!AMR-WB\n") {
+        run_ffmpeg_pipe(
+            ffmpeg,
+            &[
+                "-v",
+                "error",
+                "-f",
+                "amr",
+                "-i",
+                "pipe:0",
+                "-codec:a",
+                "libmp3lame",
+                "-q:a",
+                "5",
+                "-f",
+                "mp3",
+                "pipe:1",
+            ],
+            blob,
+        )?
+    } else if is_raw_amr_nb(blob) {
+        let mut with_hdr = Vec::with_capacity(6 + blob.len());
+        with_hdr.extend_from_slice(b"#!AMR\n");
+        with_hdr.extend_from_slice(blob);
+        run_ffmpeg_pipe(
+            ffmpeg,
+            &[
+                "-v",
+                "error",
+                "-f",
+                "amr",
+                "-i",
+                "pipe:0",
+                "-codec:a",
+                "libmp3lame",
+                "-q:a",
+                "5",
+                "-f",
+                "mp3",
+                "pipe:1",
+            ],
+            &with_hdr,
+        )?
+    } else {
+        return None;
+    };
+    Some((mp3, "mp3"))
+}
+
 pub fn decode_voice_silk(
     blob: &[u8],
     ffmpeg_path: Option<&Path>,
@@ -989,6 +1074,11 @@ pub fn decode_voice_silk(
     }
     if blob.len() >= 12 && &blob[0..4] == b"RIFF" && &blob[8..12] == b"WAVE" {
         return Some((blob.to_vec(), "wav"));
+    }
+    if let Some(ffmpeg) = ffmpeg_path {
+        if let Some(amr_mp3) = decode_amr_via_ffmpeg(blob, ffmpeg) {
+            return Some(amr_mp3);
+        }
     }
     let pcm = silk_codec::decode_silk(blob, 24000).ok()?;
     if pcm.is_empty() {
@@ -1242,5 +1332,36 @@ mod tests {
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(&wav[36..40], b"data");
         assert!(wav.len() > 44);
+    }
+
+    #[test]
+    fn test_raw_amr_nb_detection_and_decode() {
+        // 4 frames of AMR-NB FT=1 (5.15 kbps, 14 bytes/frame, TOC=0x0c).
+        let mut raw_amr = Vec::new();
+        for _ in 0..4 {
+            raw_amr.push(0x0c);
+            raw_amr.extend_from_slice(&[0u8; 13]);
+        }
+        assert!(is_raw_amr_nb(&raw_amr));
+
+        // Mixed valid frames: FT=0 (13 bytes) + FT=8 SID (6 bytes).
+        let mut mixed = vec![0x04];
+        mixed.extend_from_slice(&[0u8; 12]);
+        mixed.push(0x44);
+        mixed.extend_from_slice(&[0u8; 5]);
+        assert!(is_raw_amr_nb(&mixed));
+
+        // Truncated frame or non-AMR bytes must return false.
+        assert!(!is_raw_amr_nb(&raw_amr[..raw_amr.len() - 1]));
+        assert!(!is_raw_amr_nb(b"\x02#!SILK_V3abc"));
+
+        if let Some(ffmpeg) = crate::vault::detect_ffmpeg() {
+            let (mp3, ext) = decode_voice_silk(&raw_amr, Some(&ffmpeg)).unwrap();
+            assert_eq!(ext, "mp3");
+            assert!(
+                mp3.starts_with(b"ID3")
+                    || (mp3.len() >= 2 && mp3[0] == 0xFF && (mp3[1] & 0xE0) == 0xE0)
+            );
+        }
     }
 }
