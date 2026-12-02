@@ -41,8 +41,8 @@ const CATALOG: Record<string, Diagnosis> = {
   },
   ACCOUNT_SOURCE_ACCESS_DENIED: {
     title: '系统不允许读取微信数据',
-    cause: '数据库文件存在，但系统拒绝 WeFlow-Lite 读取。',
-    action: '检查当前系统用户对微信数据目录的读取权限后重启 WeFlow-Lite。'
+    cause: '数据库文件存在，但系统拒绝 WeFlow-Lite 读取（macOS 开启 SIP 时未授予容器或完全磁盘访问权限也会触发）。',
+    action: '在 macOS 请前往“系统设置 → 隐私与安全性 → 完全磁盘访问权限”添加并开启 WeFlow-Lite 后重启；或检查当前系统用户对微信数据目录的读取权限。'
   },
   KEY_WORKER_BINARY_MISSING: {
     title: '取钥组件缺失',
@@ -86,8 +86,8 @@ const CATALOG: Record<string, Diagnosis> = {
   },
   ACCOUNT_NATIVE_OPEN_SOURCE_UNREADABLE: {
     title: '数据库文件无法读取',
-    cause: '系统拒绝读取数据库文件：权限不足、文件只读或磁盘读写错误。',
-    action: '确认 WeFlow-Lite 对微信数据目录有读取权限（不要以不同权限运行），检查磁盘后重试。'
+    cause: '系统拒绝读取数据库文件：权限不足（macOS 未授予完全磁盘访问权限）、文件只读或磁盘读写错误。',
+    action: '在 macOS 请先前往“系统设置 → 隐私与安全性 → 完全磁盘访问权限”添加并开启 WeFlow-Lite 后重启；或确认磁盘与目录权限正常后重试。'
   },
   ACCOUNT_NATIVE_OPEN_SOURCE_UNAVAILABLE: {
     title: '数据库文件不可用',
@@ -547,7 +547,12 @@ const CATALOG: Record<string, Diagnosis> = {
   SOURCE_DIRECTORY_UNREADABLE: {
     title: '无法读取该目录',
     cause: '当前用户没有读取权限，或目录位于无法访问的位置。',
-    action: '确认文件夹可以在资源管理器中正常打开，然后重新选择。'
+    action: '确认文件夹可以在访达/资源管理器中正常打开；macOS 开启 SIP 时请授予 WeFlow-Lite“完全磁盘访问权限”后重试。'
+  },
+  SOURCE_DIRECTORY_ACCESS_DENIED: {
+    title: 'macOS 拒绝访问微信数据目录',
+    cause: '开启 SIP 时系统限制了跨应用容器目录访问，WeFlow-Lite 尚未获得“完全磁盘访问权限”或“来自其他 App 的数据”权限。',
+    action: '请前往“系统设置 → 隐私与安全性 → 完全磁盘访问权限”添加并开启 WeFlow-Lite（或在“文件与文件夹”中开启“来自其他 App 的数据”），然后重启 WeFlow-Lite 或点击“重新检测”。'
   },
   SOURCE_PATH_INVALID: {
     title: '不支持这个目录位置',

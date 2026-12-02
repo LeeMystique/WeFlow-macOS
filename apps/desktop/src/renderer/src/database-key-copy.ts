@@ -27,7 +27,7 @@ export function databaseKeyAcquisitionSeconds(platform: string | undefined, othe
 }
 
 const MAC_STEPS = [
-  '首次提取需在恢复模式临时关闭 SIP 调试限制（推荐执行 csrutil enable --without debug，或 csrutil disable）；密钥保存后即可执行 csrutil enable 恢复完整 SIP 日常使用。',
+  '开启 SIP 时请先在“系统设置 → 隐私与安全性 → 完全磁盘访问权限”中添加并开启 WeFlow-Lite（否则无法扫描微信数据目录）；首次提取密钥需在恢复模式临时关闭 SIP 调试限制（推荐 csrutil enable --without debug，或 csrutil disable），保存密钥后即可执行 csrutil enable 恢复完整 SIP 日常使用。',
   '保持电脑版微信处于登录状态（若停在登录界面，也可在授权后扫码登录）。',
   '选择数据目录后点击“连接微信”，在系统授权框中输入 Mac 登录密码。',
   'WeFlow-Lite 会自动退出并重新打开微信，在启动/自动登录的瞬间抓取密钥；全程无需操作微信，也不需要使用“辅助功能”权限。',
