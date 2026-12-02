@@ -2805,7 +2805,108 @@ pub fn read_store_emoticon_index(
     map
 }
 
+#[derive(Default)]
+pub struct ConversationVoiceBlobs {
+    pub by_svr_id: HashMap<i64, Vec<u8>>,
+    pub by_local_id: HashMap<i32, Vec<u8>>,
+}
+
+/// Batch-reads voice payload blobs for a single conversation by opening each `media_*.db` once.
+pub fn read_conversation_voice_blobs(
+    layout: &AccountDbLayout,
+    default_key_hex: Option<&str>,
+    per_db_keys: &HashMap<String, String>,
+    snapshot_dir: Option<&Path>,
+    conversation_id: &str,
+    voice_keys: &[(i64, i32)],
+) -> ConversationVoiceBlobs {
+    let mut out = ConversationVoiceBlobs::default();
+    if voice_keys.is_empty() {
+        return out;
+    }
+
+    let mut need_svr: HashSet<i64> = voice_keys
+        .iter()
+        .filter_map(|&(svr, _)| if svr > 0 { Some(svr) } else { None })
+        .collect();
+    let mut need_local: HashSet<i32> = voice_keys.iter().map(|&(_, lid)| lid).collect();
+    let chat_id = md5_hex(conversation_id);
+
+    for db_path in &layout.media_dbs {
+        if need_svr.is_empty() && need_local.is_empty() {
+            break;
+        }
+        let Ok(conn) = open_db_readonly(
+            db_path,
+            &layout.storage_root,
+            default_key_hex,
+            per_db_keys,
+            snapshot_dir,
+        ) else {
+            continue;
+        };
+        let Some(table) = find_table_case_insensitive(&conn, "VoiceInfo") else {
+            continue;
+        };
+        let cols = table_columns(&conn, &table);
+        let data_col = if cols.contains("voice_data") {
+            "voice_data"
+        } else {
+            continue;
+        };
+
+        if cols.contains("svr_id") && !need_svr.is_empty() {
+            let sql = format!("SELECT {data_col} FROM \"{table}\" WHERE svr_id = ?1 LIMIT 1");
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                let pending: Vec<i64> = need_svr.iter().copied().collect();
+                for svr_id in pending {
+                    if let Ok(blob) = stmt.query_row(params![svr_id], |r| r.get::<_, Vec<u8>>(0)) {
+                        if !blob.is_empty() {
+                            out.by_svr_id.insert(svr_id, blob);
+                            need_svr.remove(&svr_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        if cols.contains("chat_name_id") && cols.contains("local_id") && !need_local.is_empty() {
+            // Only query local_id fallback for items not yet resolved via svr_id.
+            let remaining_locals: Vec<i32> = voice_keys
+                .iter()
+                .filter(|&&(svr, _)| svr <= 0 || !out.by_svr_id.contains_key(&svr))
+                .map(|&(_, lid)| lid)
+                .filter(|lid| need_local.contains(lid))
+                .collect();
+            if !remaining_locals.is_empty() {
+                let sql = format!(
+                    "SELECT v.{data_col} FROM \"{table}\" v JOIN Name2Id n ON v.chat_name_id = n.rowid WHERE (n.user_name = ?1 OR n.user_name = ?2) AND v.local_id = ?3 LIMIT 1"
+                );
+                if let Ok(mut stmt) = conn.prepare(&sql) {
+                    for local_id in remaining_locals {
+                        if !need_local.contains(&local_id) {
+                            continue;
+                        }
+                        if let Ok(blob) = stmt.query_row(
+                            params![conversation_id, &chat_id, local_id],
+                            |r| r.get::<_, Vec<u8>>(0),
+                        ) {
+                            if !blob.is_empty() {
+                                out.by_local_id.insert(local_id, blob);
+                                need_local.remove(&local_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
 /// Reads voice payload bytes from `media/media_*.db` by matching `svr_id` / `create_time` / `local_id`.
+#[allow(dead_code)]
 pub fn read_voice_blob(
     layout: &AccountDbLayout,
     default_key_hex: Option<&str>,
