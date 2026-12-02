@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./docs/banner.png" alt="WeFlow-macOS" width="100%" />
+</p>
+
 <h1 align="center">WeFlow-macOS</h1>
 
 
