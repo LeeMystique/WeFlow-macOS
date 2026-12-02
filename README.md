@@ -54,6 +54,7 @@
      ```bash
      csrutil enable --without debug
      ```
+     > **注意**：`csrutil enable --without debug` 下系统仍会开启沙盒容器隐私保护，回到桌面后**同样需要为 `WeFlow-Lite` 打开“完全磁盘访问权限”**（见下方步骤），否则会扫描不到微信账号。
    - **方式 B（完全关闭 SIP）**：
      ```bash
      csrutil disable
@@ -82,8 +83,12 @@
      xattr -cr /Applications/WeFlow-Lite.app
      ```
    - 或前往 **系统设置 → 隐私与安全性** 底部点击 **仍要打开**。
-4. **登录微信**：打开电脑版微信并登录要导出的账号（建议提前在微信设置中开启 **“自动登录”**，体验全自动重启取钥）。
-5. **一键提取全部密钥**：
+4. **授予完全磁盘访问权限（未完全关闭 SIP 时必做）**：
+   - 无论当前处于**完整开启 SIP（`csrutil enable`）**还是**仅关闭调试限制（`csrutil enable --without debug`）**，macOS 都会保护微信沙盒容器 `~/Library/Containers/com.tencent.xinWeChat/`：
+   - 打开 **系统设置 → 隐私与安全性 → 完全磁盘访问权限**，点击左下角 `+` 将 `/Applications/WeFlow-Lite.app` 加入并打开开关（或在 **隐私与安全性 → 文件与文件夹 → WeFlow-Lite** 下开启 **“来自其他 App 的数据”**）。
+   - 仅当使用 `csrutil disable` 完全关闭 SIP 时可跳过此步（但恢复 SIP 后仍需开启）。
+5. **登录微信**：打开电脑版微信并登录要导出的账号（建议提前在微信设置中开启 **“自动登录”**，体验全自动重启取钥）。
+6. **一键提取全部密钥**：
    - 启动 `WeFlow-Lite`，阅读并同意本地隐私说明后，选择自动检测到的微信数据目录。
    - 点击 **“连接微信”**，在弹出的系统授权框中输入一次 Mac 登录密码。
    - **WeFlow-Lite 会自动完成两阶段提取**：
@@ -101,9 +106,9 @@
    ```bash
    csrutil enable
    ```
-3. **开启完整 SIP 后的容器权限设置（关键）**：
-   - macOS 在开启 SIP 时会对微信沙盒容器（`~/Library/Containers/com.tencent.xinWeChat/`）启用隐私保护；如果重新开启 SIP 后遇到**无法扫描到账号**或提示权限被拒：
-   - 打开 **系统设置 → 隐私与安全性 → 完全磁盘访问权限**，点击左下角 `+` 将 `/Applications/WeFlow-Lite.app` 加入并打开开关（或在 **隐私与安全性 → 文件与文件夹 → WeFlow-Lite** 下开启 **“来自其他 App 的数据”**）。
+3. **确认容器权限已开启（关键）**：
+   - 在**完整开启 SIP（`csrutil enable`）**与 **`csrutil enable --without debug`** 下，macOS 都会对微信沙盒容器（`~/Library/Containers/com.tencent.xinWeChat/`）启用隐私保护；若重新开启 SIP 后遇到**无法扫描到账号**或提示权限被拒：
+   - 请确保已在 **系统设置 → 隐私与安全性 → 完全磁盘访问权限** 中添加 `/Applications/WeFlow-Lite.app` 并打开开关（或在 **隐私与安全性 → 文件与文件夹 → WeFlow-Lite** 下开启 **“来自其他 App 的数据”**）。
    - 重启 `WeFlow-Lite` 后即可在开启完整 SIP 的状态下正常扫描账号与读取聊天记录，无需再关闭 SIP。
 
 ---
