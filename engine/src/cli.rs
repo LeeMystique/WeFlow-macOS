@@ -1010,6 +1010,7 @@ fn cmd_export_chat(args: &[String]) -> i32 {
                 &media_kinds,
                 &media_index,
                 None,
+                480,
             )
         } else {
             (0, 0, Vec::new(), HashMap::new())

@@ -663,6 +663,7 @@ pub fn handle_export_conversation(
         &params.media_kinds,
         &media_index,
         None,
+        params.utc_offset_minutes,
     );
 
     write_manifest_file(&manifest_path, &manifest_items)?;
@@ -949,6 +950,7 @@ fn execute_export_job(
             } else {
                 None
             },
+            params.utc_offset_minutes,
         );
 
         let manifest_path = conv_dir.join("export-manifest.json");
@@ -1620,6 +1622,160 @@ struct MediaItemOutcome {
     manifest: ManifestItem,
 }
 
+#[derive(Default)]
+struct FileNameRegistry(Mutex<HashMap<String, (String, String)>>);
+
+fn format_ts_filename(unix_ms: i64, offset_minutes: i32) -> Option<String> {
+    if unix_ms <= 0 {
+        return None;
+    }
+    let offset = FixedOffset::east_opt(offset_minutes * 60)
+        .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
+    let dt: DateTime<FixedOffset> = offset.timestamp_millis_opt(unix_ms).single()?;
+    Some(dt.format("%Y%m%d_%H%M%S").to_string())
+}
+
+fn build_timestamped_media_rel(
+    kind: &str,
+    sent_at_unix_ms: i64,
+    utc_offset_minutes: i32,
+    hash: &str,
+    ext: &str,
+) -> String {
+    let short = &hash[..hash.len().min(8)];
+    if let Some(ts) = format_ts_filename(sent_at_unix_ms, utc_offset_minutes) {
+        format!("media/{kind}/{ts}_{short}.{ext}")
+    } else {
+        let mid = &hash[..hash.len().min(16)];
+        format!("media/{kind}/{mid}.{ext}")
+    }
+}
+
+fn sanitize_original_filename(raw_name: &str, fallback_ext: &str) -> Option<(String, String)> {
+    let leaf = raw_name
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if leaf.is_empty() {
+        return None;
+    }
+    let mut cleaned = String::with_capacity(leaf.len());
+    for ch in leaf.chars() {
+        if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control() {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let cleaned = cleaned.trim().trim_start_matches('.').trim_end_matches(&['.', ' '][..]);
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let (raw_stem, clean_ext) = match cleaned.rsplit_once('.') {
+        Some((s, e)) if !e.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+            (s, e.to_ascii_lowercase())
+        }
+        _ => {
+            let ext = fallback_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+            (cleaned, ext)
+        }
+    };
+
+    let stem_trimmed = raw_stem.trim().trim_end_matches(&['.', ' '][..]);
+    if stem_trimmed.is_empty() || is_32_hex_ascii(&stem_trimmed.to_ascii_lowercase()) {
+        return None;
+    }
+    let mut end = stem_trimmed.len().min(180);
+    while end > 0 && !stem_trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let stem = stem_trimmed[..end].trim_end().to_string();
+    if stem.is_empty() {
+        return None;
+    }
+    let ext = if clean_ext.is_empty() {
+        "bin".to_string()
+    } else {
+        clean_ext
+    };
+    Some((stem, ext))
+}
+
+impl FileNameRegistry {
+    fn reserve(
+        &self,
+        orig_name: Option<&str>,
+        fallback_ext: &str,
+        sent_at_unix_ms: i64,
+        utc_offset_minutes: i32,
+        hash: &str,
+    ) -> String {
+        let Some((stem, ext)) = orig_name.and_then(|n| sanitize_original_filename(n, fallback_ext)) else {
+            return build_timestamped_media_rel("file", sent_at_unix_ms, utc_offset_minutes, hash, fallback_ext);
+        };
+
+        let mut map = self.0.lock().unwrap();
+        let cand = format!("{stem}.{ext}");
+        let key = cand.to_ascii_lowercase();
+        if let Some((existing_exact, existing_hash)) = map.get(&key) {
+            if existing_hash == hash {
+                return format!("media/file/{existing_exact}");
+            }
+        } else {
+            map.insert(key, (cand.clone(), hash.to_string()));
+            return format!("media/file/{cand}");
+        }
+
+        let short = &hash[..hash.len().min(8)];
+        let cand_short = format!("{stem}_{short}.{ext}");
+        let key_short = cand_short.to_ascii_lowercase();
+        if let Some((existing_exact, existing_hash)) = map.get(&key_short) {
+            if existing_hash == hash {
+                return format!("media/file/{existing_exact}");
+            }
+        } else {
+            map.insert(key_short, (cand_short.clone(), hash.to_string()));
+            return format!("media/file/{cand_short}");
+        }
+
+        let mut n = 2u32;
+        loop {
+            let next_cand = format!("{stem}_{short}_{n}.{ext}");
+            let next_key = next_cand.to_ascii_lowercase();
+            match map.get(&next_key) {
+                Some((existing_exact, existing_hash)) if existing_hash == hash => {
+                    return format!("media/file/{existing_exact}");
+                }
+                Some(_) => {
+                    n += 1;
+                }
+                None => {
+                    map.insert(next_key, (next_cand.clone(), hash.to_string()));
+                    return format!("media/file/{next_cand}");
+                }
+            }
+        }
+    }
+}
+
+fn reserve_non_emoji_media_rel(
+    kind: &str,
+    orig_name: Option<&str>,
+    ext: &str,
+    sent_at_unix_ms: i64,
+    utc_offset_minutes: i32,
+    hash: &str,
+    file_names: &FileNameRegistry,
+) -> String {
+    if kind == "file" {
+        file_names.reserve(orig_name, ext, sent_at_unix_ms, utc_offset_minutes, hash)
+    } else {
+        build_timestamped_media_rel(kind, sent_at_unix_ms, utc_offset_minutes, hash, ext)
+    }
+}
+
 fn make_media_error_manifest(
     status: &str,
     kind: &str,
@@ -1649,6 +1805,8 @@ fn process_single_media_item(
     conv_dir: &Path,
     media_index: &LocalMediaIndex,
     voice_blobs: &ConversationVoiceBlobs,
+    file_names: &FileNameRegistry,
+    utc_offset_minutes: i32,
     idx: usize,
     msg: &ParsedMessage,
     kind: &'static str,
@@ -1670,7 +1828,13 @@ fn process_single_media_item(
                     (blob.clone(), "silk", "voice_original_format")
                 };
             let hash = sha256_hex(&voice_bytes);
-            let rel = format!("media/voice/{hash}.{voice_ext}");
+            let rel = build_timestamped_media_rel(
+                "voice",
+                msg.sent_at_unix_ms,
+                utc_offset_minutes,
+                &hash,
+                voice_ext,
+            );
             let target = conv_dir.join(&rel);
             if save_media_bytes(&target, &voice_bytes).is_ok() {
                 return MediaItemOutcome {
@@ -1840,7 +2004,13 @@ fn process_single_media_item(
         };
 
         let hash = sha256_hex(&final_bytes);
-        let rel = format!("media/image/{hash}.{final_ext}");
+        let rel = build_timestamped_media_rel(
+            "image",
+            msg.sent_at_unix_ms,
+            utc_offset_minutes,
+            &hash,
+            &final_ext,
+        );
         let target = conv_dir.join(&rel);
         return match save_media_bytes(&target, &final_bytes) {
             Ok(_) => MediaItemOutcome {
@@ -1971,7 +2141,19 @@ fn process_single_media_item(
                 }
             };
         let hash = sha256_hex(&final_bytes);
-        let rel = format!("media/{kind}/{hash}.{final_ext}");
+        let orig_str = msg
+            .file_name
+            .as_deref()
+            .or_else(|| src_path.file_name().and_then(|n| n.to_str()));
+        let rel = reserve_non_emoji_media_rel(
+            kind,
+            orig_str,
+            &final_ext,
+            msg.sent_at_unix_ms,
+            utc_offset_minutes,
+            &hash,
+            file_names,
+        );
         let target = conv_dir.join(&rel);
         return match save_media_bytes(&target, &final_bytes) {
             Ok(_) => MediaItemOutcome {
@@ -2014,7 +2196,19 @@ fn process_single_media_item(
             "export.media_read_failed",
         );
     };
-    let rel = format!("media/{kind}/{hash}.{final_ext}");
+    let orig_str = msg
+        .file_name
+        .as_deref()
+        .or_else(|| src_path.file_name().and_then(|n| n.to_str()));
+    let rel = reserve_non_emoji_media_rel(
+        kind,
+        orig_str,
+        &final_ext,
+        msg.sent_at_unix_ms,
+        utc_offset_minutes,
+        &hash,
+        file_names,
+    );
     let target = conv_dir.join(&rel);
     match copy_media_file_atomic(&src_path, &target) {
         Ok(_) => MediaItemOutcome {
@@ -2053,9 +2247,11 @@ pub(crate) fn process_media_for_messages(
     requested_kinds: &[String],
     media_index: &LocalMediaIndex,
     avatar_contacts: Option<&HashMap<String, ContactRow>>,
+    utc_offset_minutes: i32,
 ) -> (u32, u32, Vec<ManifestItem>, HashMap<usize, String>) {
     let requested: HashSet<&str> = requested_kinds.iter().map(|s| s.as_str()).collect();
     let conv_md5 = md5_hex(conv_id);
+    let file_names = FileNameRegistry::default();
 
     let mut work_items: Vec<(usize, &'static str)> = Vec::new();
     let mut voice_keys: Vec<(i64, i32)> = Vec::new();
@@ -2119,6 +2315,8 @@ pub(crate) fn process_media_for_messages(
                     conv_dir,
                     media_index,
                     &voice_blobs,
+                    &file_names,
+                    utc_offset_minutes,
                     idx,
                     &messages[idx],
                     kind,
@@ -2146,6 +2344,8 @@ pub(crate) fn process_media_for_messages(
                                 conv_dir,
                                 media_index,
                                 &voice_blobs,
+                                &file_names,
+                                utc_offset_minutes,
                                 idx,
                                 &messages[idx],
                                 kind,
@@ -2612,6 +2812,25 @@ fn escape_html(raw: &str) -> String {
         .replace('"', "&quot;")
 }
 
+fn encode_relative_url_path(rel: &str) -> String {
+    let mut out = String::with_capacity(rel.len());
+    for &b in rel.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn display_attachment_basename(rel: &str) -> &str {
+    Path::new(rel)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel)
+}
+
 fn write_html(
     path: &Path,
     acc: &StoredAccount,
@@ -2661,18 +2880,19 @@ h1 {{ font-size: 20px; margin: 0 0 16px; }}
         )
         .map_err(|_| EngineError::internal("EXPORT_WRITE_FAILED"))?;
         if let Some(rel) = attachments.get(&idx) {
-            let esc_rel = escape_html(rel);
+            let esc_url = escape_html(&encode_relative_url_path(rel));
+            let esc_label = escape_html(display_attachment_basename(rel));
             let media_tag = match msg.export_kind {
-                "image" | "emoji" => format!(r#"<img src="{esc_rel}" alt="image" />"#),
-                "video" => format!(r#"<video controls src="{esc_rel}"></video>"#),
+                "image" | "emoji" => format!(r#"<img src="{esc_url}" alt="image" />"#),
+                "video" => format!(r#"<video controls src="{esc_url}"></video>"#),
                 "voice" => {
                     if rel.ends_with(".mp3") || rel.ends_with(".wav") || rel.ends_with(".ogg") {
-                        format!(r#"<audio controls src="{esc_rel}"></audio>"#)
+                        format!(r#"<audio controls src="{esc_url}"></audio>"#)
                     } else {
-                        format!(r#"<a href="{esc_rel}">[语音文件: {esc_rel}]</a>"#)
+                        format!(r#"<a href="{esc_url}">[语音文件: {esc_label}]</a>"#)
                     }
                 }
-                _ => format!(r#"<a href="{esc_rel}">[附件: {esc_rel}]</a>"#),
+                _ => format!(r#"<a href="{esc_url}">[附件: {esc_label}]</a>"#),
             };
             writeln!(f, r#"<div class="media">{media_tag}</div>"#)
                 .map_err(|_| EngineError::internal("EXPORT_WRITE_FAILED"))?;
@@ -2704,10 +2924,14 @@ fn write_markdown(
             .map_err(|_| EngineError::internal("EXPORT_WRITE_FAILED"))?;
         writeln!(f, "{}\n", text).map_err(|_| EngineError::internal("EXPORT_WRITE_FAILED"))?;
         if let Some(rel) = attachments.get(&idx) {
+            let encoded = encode_relative_url_path(rel);
             if matches!(msg.export_kind, "image" | "emoji") {
-                writeln!(f, "![]({rel})\n")
+                writeln!(f, "![]({encoded})\n")
             } else {
-                writeln!(f, "[附件]({rel})\n")
+                let label = display_attachment_basename(rel)
+                    .replace('[', "\\[")
+                    .replace(']', "\\]");
+                writeln!(f, "[{label}]({encoded})\n")
             }
             .map_err(|_| EngineError::internal("EXPORT_WRITE_FAILED"))?;
         }
@@ -3006,4 +3230,68 @@ fn write_weclone_json(
         .map_err(|_| EngineError::internal("EXPORT_WRITE_FAILED"))?;
     fs::write(path, serialized).map_err(|_| EngineError::internal("EXPORT_WRITE_FAILED"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_original_filename_cases() {
+        assert_eq!(
+            sanitize_original_filename("folder/项目方案 v2:最终版?.pdf", "bin"),
+            Some(("项目方案 v2_最终版_".to_string(), "pdf".to_string()))
+        );
+        assert_eq!(
+            sanitize_original_filename("...hidden_doc", "docx"),
+            Some(("hidden_doc".to_string(), "docx".to_string()))
+        );
+        assert_eq!(
+            sanitize_original_filename("0123456789abcdef0123456789abcdef.pdf", "pdf"),
+            None
+        );
+        let long_cn = "测试文件名".repeat(50) + ".xlsx";
+        let (stem, ext) = sanitize_original_filename(&long_cn, "bin").unwrap();
+        assert_eq!(ext, "xlsx");
+        assert!(stem.len() <= 180);
+    }
+
+    #[test]
+    fn test_file_name_registry_dedup_and_collision() {
+        let reg = FileNameRegistry::default();
+        let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        assert_eq!(
+            reg.reserve(Some("Report 2026.pdf"), "pdf", 1_700_000_000_000, 480, h1),
+            "media/file/Report 2026.pdf"
+        );
+        // Same content + different case reuses exact canonical path.
+        assert_eq!(
+            reg.reserve(Some("report 2026.pdf"), "pdf", 1_700_000_001_000, 480, h1),
+            "media/file/Report 2026.pdf"
+        );
+        // Different content + colliding case gets 8-char hash suffix.
+        assert_eq!(
+            reg.reserve(Some("report 2026.pdf"), "pdf", 1_700_000_002_000, 480, h2),
+            "media/file/report 2026_bbbbbbbb.pdf"
+        );
+    }
+
+    #[test]
+    fn test_timestamp_and_url_encoding() {
+        assert_eq!(format_ts_filename(0, 480), None);
+        assert_eq!(
+            format_ts_filename(1_700_000_000_000, 480),
+            Some("20231115_061320".to_string())
+        );
+        assert_eq!(
+            build_timestamped_media_rel("image", 1_700_000_000_000, 480, "12345678abcdef", "jpg"),
+            "media/image/20231115_061320_12345678.jpg"
+        );
+        assert_eq!(
+            encode_relative_url_path("media/file/方案 #1 (最终).pdf"),
+            "media/file/%E6%96%B9%E6%A1%88%20%231%20%28%E6%9C%80%E7%BB%88%29.pdf"
+        );
+    }
 }
