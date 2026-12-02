@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit};
 use aes::Aes128;
@@ -51,7 +53,7 @@ pub fn is_wxgf_format(bytes: &[u8]) -> bool {
     bytes.len() >= 8 && &bytes[0..4] == b"wxgf"
 }
 
-fn detect_decrypted_media_format(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+pub(crate) fn detect_decrypted_media_format(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     if let Some(raster) = detect_raster_format(bytes) {
         return Some(raster);
     }
@@ -748,6 +750,280 @@ pub fn handle_configure_image_key(
     }
 }
 
+pub fn aes_128_cbc_decrypt(
+    ciphertext: &[u8],
+    key: &[u8; 16],
+    iv: &[u8; 16],
+) -> Result<Vec<u8>, ()> {
+    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+        return Err(());
+    }
+    let cipher = Aes128::new(GenericArray::from_slice(key));
+    let mut out = Vec::with_capacity(ciphertext.len());
+    let mut prev = *iv;
+    for chunk in ciphertext.chunks_exact(16) {
+        let mut ct_block = [0u8; 16];
+        ct_block.copy_from_slice(chunk);
+        let mut block = ct_block;
+        cipher.decrypt_block(GenericArray::from_mut_slice(&mut block));
+        for (b, p) in block.iter_mut().zip(prev.iter()) {
+            *b ^= *p;
+        }
+        out.extend_from_slice(&block);
+        prev = ct_block;
+    }
+    let Some(&pad_len) = out.last() else {
+        return Err(());
+    };
+    let p = pad_len as usize;
+    if !(1..=16).contains(&p)
+        || out.len() < p
+        || !out[out.len() - p..].iter().all(|&b| b == pad_len)
+    {
+        return Err(());
+    }
+    out.truncate(out.len() - p);
+    Ok(out)
+}
+
+pub fn derive_emoticon_aes_key_candidates(
+    account_dir: &Path,
+    subject_id: Option<&str>,
+) -> Vec<[u8; 16]> {
+    let doc_roots = collect_wechat_documents_roots(account_dir);
+    let uin_md5_prefix = account_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|f| split_account_folder_name(f).1);
+    let uins = collect_uin_candidates(&doc_roots, uin_md5_prefix.as_deref());
+    let usernames = collect_username_candidates(account_dir, subject_id, &doc_roots);
+
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+    for uin in uins {
+        for username in &usernames {
+            let digest = Md5::digest(format!("{uin}{username}EMOTICON").as_bytes());
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(&digest[..16]);
+            if seen.insert(arr) {
+                keys.push(arr);
+            }
+        }
+    }
+    keys
+}
+
+pub fn decrypt_emoticon_bytes(raw: &[u8], keys: &[[u8; 16]]) -> Option<DecryptedImage> {
+    if let Some((ext, mime)) = detect_decrypted_media_format(raw) {
+        return Some(DecryptedImage {
+            bytes: raw.to_vec(),
+            ext,
+            mime,
+        });
+    }
+    if raw.len() < 16 || raw.len() % 16 != 0 {
+        return None;
+    }
+    for key in keys {
+        let Ok(dec) = aes_128_cbc_decrypt(raw, key, key) else {
+            continue;
+        };
+        if let Some((ext, mime)) = detect_decrypted_media_format(&dec) {
+            return Some(DecryptedImage {
+                bytes: dec,
+                ext,
+                mime,
+            });
+        }
+    }
+    None
+}
+
+pub fn decrypt_emoticon_store_bundle(raw: &[u8], keys: &[[u8; 16]]) -> Option<Vec<u8>> {
+    if detect_decrypted_media_format(raw).is_some() {
+        return Some(raw.to_vec());
+    }
+    if raw.len() < 16 || raw.len() % 16 != 0 {
+        return None;
+    }
+    for key in keys {
+        let Ok(dec) = aes_128_cbc_decrypt(raw, key, key) else {
+            continue;
+        };
+        if detect_decrypted_media_format(&dec).is_some() {
+            return Some(dec);
+        }
+    }
+    None
+}
+
+fn find_hevc_start_offset(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(5)
+        .position(|w| w == [0x00, 0x00, 0x00, 0x01, 0x40])
+        .or_else(|| {
+            bytes
+                .windows(4)
+                .position(|w| w == [0x00, 0x00, 0x01, 0x40])
+        })
+        .or_else(|| {
+            bytes
+                .windows(4)
+                .position(|w| w == [0x00, 0x00, 0x00, 0x01])
+        })
+}
+
+fn run_ffmpeg_pipe(ffmpeg_path: &Path, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+    let mut child = Command::new(ffmpeg_path)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let output = std::thread::scope(|s| {
+        s.spawn(move || {
+            let _ = stdin.write_all(input);
+            drop(stdin);
+        });
+        child.wait_with_output().ok()
+    })?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    Some(output.stdout)
+}
+
+pub fn transcode_wxgf(
+    bytes: &[u8],
+    ffmpeg_path: Option<&Path>,
+    prefer_gif: bool,
+) -> Option<DecryptedImage> {
+    if !is_wxgf_format(bytes) {
+        return None;
+    }
+    let ffmpeg = ffmpeg_path?;
+    let off = find_hevc_start_offset(bytes)?;
+    let hevc = &bytes[off..];
+    if hevc.is_empty() {
+        return None;
+    }
+    if prefer_gif {
+        if let Some(out) = run_ffmpeg_pipe(
+            ffmpeg,
+            &["-v", "error", "-f", "hevc", "-i", "pipe:0", "-f", "gif", "pipe:1"],
+            hevc,
+        ) {
+            if let Some((ext, mime)) = detect_raster_format(&out) {
+                return Some(DecryptedImage {
+                    bytes: out,
+                    ext,
+                    mime,
+                });
+            }
+        }
+    }
+    let out = run_ffmpeg_pipe(
+        ffmpeg,
+        &[
+            "-v",
+            "error",
+            "-f",
+            "hevc",
+            "-i",
+            "pipe:0",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-q:v",
+            "3",
+            "pipe:1",
+        ],
+        hevc,
+    )?;
+    let (ext, mime) = detect_raster_format(&out)?;
+    Some(DecryptedImage {
+        bytes: out,
+        ext,
+        mime,
+    })
+}
+
+pub fn wrap_pcm_as_wav(pcm_s16le: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let bits_per_sample: u16 = 16;
+    let block_align = channels * (bits_per_sample / 8);
+    let byte_rate = sample_rate * block_align as u32;
+    let data_len = pcm_s16le.len() as u32;
+    let riff_len = 36u32.saturating_add(data_len);
+
+    let mut wav = Vec::with_capacity(44 + pcm_s16le.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_len.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&channels.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&block_align.to_le_bytes());
+    wav.extend_from_slice(&bits_per_sample.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(pcm_s16le);
+    wav
+}
+
+pub fn decode_voice_silk(
+    blob: &[u8],
+    ffmpeg_path: Option<&Path>,
+) -> Option<(Vec<u8>, &'static str)> {
+    if blob.len() >= 3 && &blob[0..3] == b"ID3"
+        || (blob.len() >= 2 && blob[0] == 0xFF && (blob[1] & 0xE0) == 0xE0)
+    {
+        return Some((blob.to_vec(), "mp3"));
+    }
+    if blob.len() >= 12 && &blob[0..4] == b"RIFF" && &blob[8..12] == b"WAVE" {
+        return Some((blob.to_vec(), "wav"));
+    }
+    let pcm = silk_codec::decode_silk(blob, 24000).ok()?;
+    if pcm.is_empty() {
+        return None;
+    }
+    if let Some(ffmpeg) = ffmpeg_path {
+        if let Some(mp3) = run_ffmpeg_pipe(
+            ffmpeg,
+            &[
+                "-v",
+                "error",
+                "-f",
+                "s16le",
+                "-ar",
+                "24000",
+                "-ac",
+                "1",
+                "-i",
+                "pipe:0",
+                "-codec:a",
+                "libmp3lame",
+                "-q:a",
+                "5",
+                "-f",
+                "mp3",
+                "pipe:1",
+            ],
+            &pcm,
+        ) {
+            return Some((mp3, "mp3"));
+        }
+    }
+    Some((wrap_pcm_as_wav(&pcm, 24000, 1), "wav"))
+}
+
 pub fn handle_clear_image_key(
     vault: &VaultStore,
     req: ClearImageKeyRequest,
@@ -911,5 +1187,60 @@ mod tests {
         assert_eq!(derived.provider, "macos-v2-derived");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_aes_cbc_emoticon_decryption() {
+        use aes::cipher::BlockEncrypt;
+
+        let mut plain = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        plain.resize(64, 0x2A);
+        let key_digest = Md5::digest(b"12345678wxid_demo_accountEMOTICON");
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&key_digest[..16]);
+
+        let pad_len = 16 - (plain.len() % 16);
+        let mut padded = plain.clone();
+        padded.extend(std::iter::repeat(pad_len as u8).take(pad_len));
+
+        let cipher = Aes128::new(GenericArray::from_slice(&key));
+        let mut ct = Vec::with_capacity(padded.len());
+        let mut prev = key;
+        for chunk in padded.chunks_exact(16) {
+            let mut block = [0u8; 16];
+            for ((b, &p), &ivb) in block.iter_mut().zip(chunk.iter()).zip(prev.iter()) {
+                *b = p ^ ivb;
+            }
+            cipher.encrypt_block(GenericArray::from_mut_slice(&mut block));
+            ct.extend_from_slice(&block);
+            prev = block;
+        }
+
+        let dec = aes_128_cbc_decrypt(&ct, &key, &key).unwrap();
+        assert_eq!(dec, plain);
+
+        let wrong_key = [0x99u8; 16];
+        let emo = decrypt_emoticon_bytes(&ct, &[wrong_key, key]).unwrap();
+        assert_eq!(emo.ext, "gif");
+        assert_eq!(emo.bytes, plain);
+    }
+
+    #[test]
+    fn test_silk_voice_decode_to_wav_roundtrip() {
+        // Generate 100ms of 24kHz silence/tone PCM (s16le) -> SILK -> WAV
+        let mut pcm = Vec::with_capacity(2400 * 2);
+        for i in 0..2400 {
+            let sample: i16 = ((i % 60) as i16 - 30) * 200;
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        let silk = silk_codec::encode_silk(&pcm, 24000, 24000, true).unwrap();
+        assert!(silk.starts_with(b"\x02#!SILK_V3"));
+
+        let (wav, ext) = decode_voice_silk(&silk, None).unwrap();
+        assert_eq!(ext, "wav");
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[36..40], b"data");
+        assert!(wav.len() > 44);
     }
 }

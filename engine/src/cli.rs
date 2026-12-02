@@ -7,8 +7,9 @@ use chrono::{DateTime, FixedOffset, TimeZone};
 use walkdir::WalkDir;
 
 use crate::export::{
-    format_extension, process_media_for_messages, sanitize_folder_name, write_export_document,
-    DirectExportParams, CHAT_EXPORT_MEDIA_KINDS, CHAT_EXPORT_XLSX_DEFAULT_COLUMNS,
+    build_local_media_index, format_extension, process_media_for_messages, sanitize_folder_name,
+    write_export_document, DirectExportParams, LocalMediaIndex, CHAT_EXPORT_MEDIA_KINDS,
+    CHAT_EXPORT_XLSX_DEFAULT_COLUMNS,
 };
 use crate::key_extract::{
     auto_detect_macos_db_storage_dirs, collect_encrypted_dbs, decrypt_database_file,
@@ -19,12 +20,12 @@ use crate::media::{
     auto_derive_image_keys, derive_xor_key_from_legacy_dat, derive_xor_key_from_v4_tail,
     find_sample_dat_files,
 };
-use crate::vault::{new_uuid_v4, StoredAccount};
+use crate::vault::{detect_ffmpeg, new_uuid_v4, StoredAccount};
 use crate::wcdb::{
     clean_account_subject_id, detect_self_username, inspect_layout, load_optional_user_keys,
     md5_hex, normalize_unix_ms, open_db_readonly, parse_keys_json_str, read_contacts_all,
-    read_conversation_messages, read_conversations_all, read_hardlink_index, AccountDbLayout,
-    ContactRow, CHAT_EXPORT_MESSAGE_TYPES,
+    read_conversation_messages, read_conversations_all, AccountDbLayout, ContactRow,
+    CHAT_EXPORT_MESSAGE_TYPES,
 };
 
 struct TempSnapDir(PathBuf);
@@ -948,10 +949,10 @@ fn cmd_export_chat(args: &[String]) -> i32 {
         ..Default::default()
     };
 
-    let hardlinks = if include_media {
-        read_hardlink_index(&layout, default_key.as_deref(), &per_db_keys, Some(snap_dir))
+    let media_index = if include_media {
+        build_local_media_index(&acc, &layout, Some(snap_dir), detect_ffmpeg())
     } else {
-        HashMap::new()
+        LocalMediaIndex::empty(detect_ffmpeg())
     };
     let media_kinds: Vec<String> = if include_media {
         CHAT_EXPORT_MEDIA_KINDS
@@ -1007,7 +1008,7 @@ fn cmd_export_chat(args: &[String]) -> i32 {
                 &msgs,
                 &conv_dir,
                 &media_kinds,
-                &hardlinks,
+                &media_index,
                 None,
             )
         } else {
