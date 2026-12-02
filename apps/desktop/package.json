@@ -107,6 +107,9 @@
       "category": "public.app-category.utilities",
       "artifactName": "WeFlow-Lite-${version}-${arch}.${ext}",
       "icon": "icon.icns",
+      "extendInfo": {
+        "NSAppDataUsageDescription": "WeFlow-Lite 需要读取微信应用容器中的本地聊天数据库与媒体目录，用于全本地检索、导出与年度报告生成。"
+      },
       "identity": null,
       "hardenedRuntime": false,
       "gatekeeperAssess": false,

@@ -101,7 +101,10 @@
    ```bash
    csrutil enable
    ```
-3. 重启回到系统后，可直接正常使用 `WeFlow-Lite` 查看、导出与生成报告，无需再次关闭 SIP。
+3. **开启完整 SIP 后的容器权限设置（关键）**：
+   - macOS 在开启 SIP 时会对微信沙盒容器（`~/Library/Containers/com.tencent.xinWeChat/`）启用隐私保护；如果重新开启 SIP 后遇到**无法扫描到账号**或提示权限被拒：
+   - 打开 **系统设置 → 隐私与安全性 → 完全磁盘访问权限**，点击左下角 `+` 将 `/Applications/WeFlow-Lite.app` 加入并打开开关（或在 **隐私与安全性 → 文件与文件夹 → WeFlow-Lite** 下开启 **“来自其他 App 的数据”**）。
+   - 重启 `WeFlow-Lite` 后即可在开启完整 SIP 的状态下正常扫描账号与读取聊天记录，无需再关闭 SIP。
 
 ---
 

@@ -207,7 +207,9 @@ export function OnboardingWizard({ onComplete, onCancel }: Props) {
                   {detected.length > 0 ? <OnboardingAccountList choices={detected}
                     value={selectedDetected?.value ?? null}
                     onChange={path => { changeSource(path); setSourcePanel(null) }} />
-                    : <p className="setup-note">未检测到账号，请选择数据目录。</p>}
+                    : platform === 'darwin' && detection?.diagnostics.includes('SOURCE_DIRECTORY_ACCESS_DENIED')
+                      ? <p className="setup-note" role="status">macOS 拒绝访问微信数据目录（常见于开启 SIP 后未授予权限）：请前往“系统设置 → 隐私与安全性 → 完全磁盘访问权限”（或“文件与文件夹 → 来自其他 App 的数据”）添加并开启 WeFlow-Lite，再点击“重新检测”或手动选择目录。</p>
+                      : <p className="setup-note">未检测到账号，请选择数据目录。</p>}
                 </div>
                 {!selectedSource && directoryField}
                 <div className="setup-source-options" aria-label="其他连接方式">
